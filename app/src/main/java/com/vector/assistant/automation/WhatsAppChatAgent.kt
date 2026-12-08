@@ -32,6 +32,7 @@ object WhatsAppChatAgent {
     private val lock = Any()
     private val watchedContacts = LinkedHashSet<String>()
     private val replyMap = LinkedHashMap<String, PendingWhatsAppReply>()
+    private val chatLogBySender = LinkedHashMap<String, MutableList<String>>()
 
     @Volatile
     var lastMessagedContact: String? = null
@@ -139,8 +140,33 @@ object WhatsAppChatAgent {
                     replyMap.remove(firstKey)
                 }
             }
+
+            val senderKey = cleanSender.lowercase(Locale.getDefault())
+            val logList = chatLogBySender.getOrPut(senderKey) { ArrayList() }
+            logList.add("$cleanSender: $cleanMsg")
+            if (logList.size > 30) {
+                logList.removeAt(0)
+            }
         }
         return true
+    }
+
+    fun getCapturedChatTranscript(targetName: String = ""): String {
+        synchronized(lock) {
+            val cleanTarget = targetName.trim().lowercase(Locale.getDefault())
+            if (cleanTarget.isNotEmpty()) {
+                val matched = chatLogBySender.entries.firstOrNull { (k, _) ->
+                    k.contains(cleanTarget) || cleanTarget.contains(k)
+                }?.value
+                if (!matched.isNullOrEmpty()) return matched.joinToString("\n")
+            }
+            val latestSender = lastIncomingSender?.lowercase(Locale.getDefault())
+            if (latestSender != null) {
+                val list = chatLogBySender[latestSender]
+                if (!list.isNullOrEmpty()) return list.joinToString("\n")
+            }
+            return chatLogBySender.values.lastOrNull()?.joinToString("\n") ?: ""
+        }
     }
 
     fun getBestReplyTarget(explicitTarget: String = ""): String {

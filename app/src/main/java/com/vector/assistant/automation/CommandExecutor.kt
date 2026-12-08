@@ -9,8 +9,10 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.provider.CallLog
 import android.provider.ContactsContract
+import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import com.vector.assistant.ai.GeminiBrainClient
@@ -152,9 +154,12 @@ class CommandExecutor(
             "volume_up" -> handleVolume(raise = true, raw = decision.transcript)
             "volume_down" -> handleVolume(raise = false, raw = decision.transcript)
             "call" -> handleCall(decision.target.ifBlank { decision.transcript })
+            "whatsapp_call" -> handleWhatsAppCall(decision.target, decision.message)
             "whatsapp_bulk" -> handleMultiContactWhatsAppStructured(decision.target, decision.message)
             "whatsapp_single" -> handleSingleWhatsAppStructured(decision.target, decision.message)
             "whatsapp_reply" -> handleWhatsAppReply(decision.target, decision.message, decision.reply)
+            "analyze_chat" -> handleAnalyzeChat(decision.target, decision.message, decision.transcript)
+            "system_control" -> handleSystemControl(decision.target.ifBlank { decision.transcript })
             "read_screen" -> handleReadScreen()
             "app_click" -> handleAppClick(decision.target.ifBlank { decision.message })
             "app_type" -> handleAppType(decision.message.ifBlank { decision.target })
@@ -219,6 +224,21 @@ class CommandExecutor(
             }
             command.contains("screen par kya") || command.contains("screen read") || command.contains("read screen") -> {
                 handleReadScreen()
+            }
+            command.contains("analyze") || command.contains("khulasa") || command.contains("behaviour") || command.contains("relation") || command.contains("chat ka") -> {
+                handleAnalyzeChat("", rawText, rawText)
+            }
+            command.contains("screenshot") || command.contains("screen shot") -> {
+                handleSystemControl("screenshot")
+            }
+            command.contains("quick settings") || command.contains("control panel") -> {
+                handleSystemControl("quick_settings")
+            }
+            command.contains("silent mode") || command == "silent" || command.contains("phone silent") -> {
+                handleSystemControl("silent")
+            }
+            command.contains("vibrate mode") || command == "vibrate" -> {
+                handleSystemControl("vibrate")
             }
             command.contains("is ka reply") || command.contains("reply do") || command.contains("jawab do") -> {
                 handleWhatsAppReply("", rawText, "")
@@ -909,7 +929,7 @@ class CommandExecutor(
                 return
             }
             onLog("App Task: Launched $opened -> Goal: \"$cleanGoal\"")
-            waitMs = 2100L
+            waitMs = 1800L
         } else {
             onWakeScreenRequested?.invoke(true)
             onLog("App Task (Current Screen): \"$cleanGoal\"")
@@ -918,9 +938,248 @@ class CommandExecutor(
         inAppTaskAgent.runTask(
             goal = cleanGoal,
             initialWaitMs = waitMs,
+            expectedPackageHint = if (appName.isNotEmpty()) appName else null,
             youtubeAutoPlayPackage = if (appName.contains("youtube", ignoreCase = true)) "com.google.android.youtube" else null
         ) { reply, badge ->
             speakAndFinish(reply, badge = badge)
+        }
+    }
+
+    private fun handleWhatsAppCall(targetRaw: String, callTypeRaw: String) {
+        val isVideo = callTypeRaw.contains("video", ignoreCase = true)
+        val acc = VectorAccessibilityService.instance
+        if (acc == null) {
+            speakAndFinish("WhatsApp call ke liye Settings mein Accessibility Service 'Vector Assistant' on karein.", badge = "Accessibility Required")
+            return
+        }
+
+        val cleanTarget = targetRaw.trim()
+        val activePkg = acc.getActivePackageName()
+        val wantCurrentScreen = cleanTarget.isEmpty() ||
+            cleanTarget.equals("current_screen", ignoreCase = true) ||
+            cleanTarget.contains("samne", ignoreCase = true) ||
+            cleanTarget.contains("is ko", ignoreCase = true)
+
+        if (wantCurrentScreen && (activePkg == "com.whatsapp" || activePkg == "com.whatsapp.w4b")) {
+            val buttonLabel = if (isVideo) "Video call" else "Voice call"
+            if (acc.clickElementByText(buttonLabel)) {
+                speakAndFinish("WhatsApp ${if (isVideo) "video" else "voice"} call mila raha hoon.", badge = "WhatsApp Call")
+                return
+            }
+        }
+
+        if (cleanTarget.isEmpty() || cleanTarget.equals("current_screen", ignoreCase = true)) {
+            speakAndFinish("WhatsApp par kisko call karni hai?", badge = "WhatsApp Call")
+            return
+        }
+
+        val resolved = resolveContact(cleanTarget)
+        val phoneNumber = resolved?.second
+        val displayName = resolved?.first ?: cleanTarget
+        val formattedNumber = phoneNumber?.replace("+", "")?.replace(" ", "")?.replace("-", "") ?: ""
+
+        onWakeScreenRequested?.invoke(true)
+        if (formattedNumber.isNotEmpty()) {
+            val url = "https://api.whatsapp.com/send?phone=$formattedNumber"
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    setPackage("com.whatsapp")
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                context.startActivity(intent)
+            } catch (_: Exception) {
+                launchAppByQuery("whatsapp")
+            }
+        } else {
+            launchAppByQuery("whatsapp")
+        }
+
+        val goal = if (isVideo) {
+            "Start a WhatsApp Video Call with '$displayName' by tapping Video call button"
+        } else {
+            "Start a WhatsApp Voice Call with '$displayName' by tapping Voice call button"
+        }
+        inAppTaskAgent.runTask(
+            goal = goal,
+            initialWaitMs = 1900L,
+            expectedPackageHint = "whatsapp"
+        ) { reply, badge ->
+            speakAndFinish(reply, badge = badge)
+        }
+    }
+
+    private fun handleAnalyzeChat(targetRaw: String, messageOrChatRaw: String, transcriptRaw: String) {
+        if (!geminiBrain.isConnected()) {
+            speakAndFinish("Deep chat analysis ke liye Settings mein Gemini API key connect karein.", badge = "Setup Required")
+            return
+        }
+
+        val cleanTarget = targetRaw.trim()
+        val candidateText = messageOrChatRaw.trim()
+        val userPastedChat = candidateText.length > 90 && (candidateText.contains("\n") || candidateText.contains(":"))
+
+        scope.launch {
+            VectorSessionState.setState(com.vector.assistant.model.VectorState.THINKING, "Analyzing chat deeply...")
+            var chatTranscript = ""
+            if (userPastedChat) {
+                chatTranscript = candidateText
+            } else {
+                val acc = VectorAccessibilityService.instance
+                val activePkg = acc?.getActivePackageName().orEmpty()
+                val isChatAppOpen = activePkg.contains("whatsapp") || activePkg.contains("instagram") ||
+                    activePkg.contains("messenger") || activePkg.contains("telegram") ||
+                    activePkg.contains("messaging") || activePkg.contains("mms")
+
+                if (acc != null && isChatAppOpen) {
+                    onLog("Chat Analyzer: Reading open chat from $activePkg...")
+                    chatTranscript = acc.captureScrollableChatTranscript(maxScrolls = 2)
+                }
+
+                if (chatTranscript.isBlank()) {
+                    chatTranscript = WhatsAppChatAgent.getCapturedChatTranscript(cleanTarget)
+                }
+
+                if (chatTranscript.isBlank() && acc != null) {
+                    chatTranscript = acc.captureScreenContext(2400)
+                }
+            }
+
+            if (chatTranscript.isBlank()) {
+                speakAndFinish(
+                    "Koi chat screen par khuli nahi mili aur na hi chat paste ki gayi hai. WhatsApp chat khol kar ya chat text paste karke dobara bolein.",
+                    badge = "Chat Analysis"
+                )
+                return@launch
+            }
+
+            onLog("Chat Analyzer: Deeply analyzing ${chatTranscript.length} chars...")
+            val result = geminiBrain.analyzeChatDeeply(
+                chatContent = chatTranscript,
+                userFocus = transcriptRaw.ifBlank { candidateText }
+            )
+
+            if (result.isSuccess) {
+                VectorSessionState.addVectorMessage(result.fullReport, badge = "Chat Analysis")
+                onLog("Chat Analysis Complete.")
+                speaker.speak(result.spokenSummary) {
+                    if (isContinuousChatActive) {
+                        onContinuousChatNextTurn?.invoke()
+                    } else {
+                        onCycleComplete?.invoke()
+                    }
+                }
+            } else {
+                speakAndFinish(result.spokenSummary, badge = "Analysis Error")
+            }
+        }
+    }
+
+    private fun handleSystemControl(actionRaw: String) {
+        val action = actionRaw.lowercase(Locale.getDefault()).trim()
+        val acc = VectorAccessibilityService.instance
+
+        when {
+            action.contains("screenshot") -> {
+                if (acc?.takeScreenshot() == true) {
+                    speakAndFinish("Screenshot le liya gaya hai.", badge = "Screenshot")
+                } else {
+                    speakAndFinish("Screenshot ke liye Accessibility Service 'Vector Assistant' on karein.", badge = "Accessibility Required")
+                }
+            }
+            action.contains("quick_settings") -> {
+                if (acc != null) {
+                    acc.openQuickSettings()
+                    speakAndFinish("Quick Settings panel khol diya hai.", badge = "Quick Settings")
+                } else {
+                    speakAndFinish("Quick Settings ke liye Accessibility Service on karein.", badge = "Accessibility Required")
+                }
+            }
+            action.contains("recents") -> {
+                if (acc != null) {
+                    acc.openRecents()
+                    speakAndFinish("Recent apps khol di hain.", badge = "Recents")
+                } else {
+                    speakAndFinish("Accessibility Service on karein.", badge = "Accessibility Required")
+                }
+            }
+            action.contains("split") -> {
+                if (acc?.toggleSplitScreen() == true) {
+                    speakAndFinish("Split screen toggle kar di hai.", badge = "Split Screen")
+                } else {
+                    speakAndFinish("Split screen is waqt available nahi hai.", badge = "Split Screen")
+                }
+            }
+            action.contains("silent") -> {
+                try {
+                    audioManager?.ringerMode = AudioManager.RINGER_MODE_SILENT
+                    speakAndFinish("Phone silent mode par kar diya gaya hai.", badge = "Silent Mode")
+                } catch (_: Exception) {
+                    speakAndFinish("Silent mode ke liye Do Not Disturb permission check karein.", badge = "Permission Needed")
+                }
+            }
+            action.contains("vibrate") -> {
+                try {
+                    audioManager?.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                    speakAndFinish("Phone vibrate mode par kar diya hai.", badge = "Vibrate Mode")
+                } catch (_: Exception) {
+                    speakAndFinish("Vibrate mode set nahi ho saka.", badge = "Audio")
+                }
+            }
+            action.contains("normal_ring") -> {
+                try {
+                    audioManager?.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                    speakAndFinish("Phone normal ring mode par kar diya hai.", badge = "Ring Mode")
+                } catch (_: Exception) {
+                    speakAndFinish("Ring mode set nahi ho saka.", badge = "Audio")
+                }
+            }
+            action.contains("wifi") || action.contains("internet") -> {
+                onWakeScreenRequested?.invoke(true)
+                val panelAction = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    if (action.contains("wifi")) Settings.Panel.ACTION_WIFI else Settings.Panel.ACTION_INTERNET_CONNECTIVITY
+                } else {
+                    Settings.ACTION_WIFI_SETTINGS
+                }
+                try {
+                    context.startActivity(Intent(panelAction).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK })
+                    speakAndFinish("Wi-Fi / Internet panel khol diya hai.", badge = "Wi-Fi Panel")
+                } catch (_: Exception) {
+                    speakAndFinish("Wi-Fi settings kholne mein masla aaya.", badge = "Settings")
+                }
+            }
+            action.contains("bluetooth") -> {
+                onWakeScreenRequested?.invoke(true)
+                try {
+                    context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK })
+                    speakAndFinish("Bluetooth settings khol di hain.", badge = "Bluetooth")
+                } catch (_: Exception) {
+                    speakAndFinish("Bluetooth settings nahi khul sakin.", badge = "Bluetooth")
+                }
+            }
+            action.contains("volume_panel") -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    onWakeScreenRequested?.invoke(true)
+                    context.startActivity(Intent(Settings.Panel.ACTION_VOLUME).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK })
+                    speakAndFinish("Volume panel khol diya hai.", badge = "Volume")
+                } else {
+                    handleVolume(raise = true, raw = action)
+                }
+            }
+            action.contains("swipe") -> {
+                if (acc?.performSwipe(action) == true) {
+                    speakAndFinish("Swipe kar diya hai.", badge = "Gesture")
+                } else {
+                    speakAndFinish("Swipe karne ke liye Accessibility Service on karein.", badge = "Accessibility Required")
+                }
+            }
+            else -> {
+                if (acc != null) {
+                    acc.openQuickSettings()
+                    speakAndFinish("Quick settings khol di hain.", badge = "Control")
+                } else {
+                    speakAndFinish("Yeh system control command samajh nahi aayi.", badge = "Control")
+                }
+            }
         }
     }
 
@@ -981,18 +1240,52 @@ class CommandExecutor(
         }
 
         val digitsOnly = targetName.filter { it.isDigit() || it == '+' }
-        val phoneNumber = if (digitsOnly.length >= 5) digitsOnly else lookupContactNumber(targetName)
+        var resolvedDisplayName = targetName
+        var phoneNumber: String? = if (digitsOnly.length >= 5) digitsOnly else null
+
+        // Check if user wants to call the contact/number currently visible on WhatsApp/screen
+        val wantsCurrentScreen = targetName.equals("current_screen", ignoreCase = true) ||
+            targetName.contains("samne", ignoreCase = true) ||
+            targetName.contains("is ko", ignoreCase = true) ||
+            targetName.contains("is number", ignoreCase = true) ||
+            targetName.contains("open chat", ignoreCase = true)
+
+        if (phoneNumber == null && wantsCurrentScreen) {
+            val screenInfo = VectorAccessibilityService.instance?.extractActiveScreenPhoneNumbersAndNames()
+            val screenNum = screenInfo?.first?.firstOrNull()
+            if (screenNum != null) {
+                phoneNumber = screenNum
+                resolvedDisplayName = screenInfo.second.firstOrNull() ?: screenNum
+            } else {
+                val screenName = screenInfo?.second?.firstOrNull()
+                if (screenName != null) {
+                    val match = resolveContact(screenName)
+                    if (match != null) {
+                        resolvedDisplayName = match.first
+                        phoneNumber = match.second
+                    }
+                }
+            }
+        }
+
+        if (phoneNumber == null && !wantsCurrentScreen) {
+            val match = resolveContact(targetName)
+            if (match != null) {
+                resolvedDisplayName = match.first
+                phoneNumber = match.second
+            }
+        }
 
         if (phoneNumber != null) {
             onWakeScreenRequested?.invoke(true)
-            onLog("Action: Calling $targetName ($phoneNumber)")
+            onLog("Action: Calling $resolvedDisplayName ($phoneNumber)")
             val callIntent = Intent(Intent.ACTION_CALL).apply {
                 data = Uri.parse("tel:$phoneNumber")
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK
             }
             try {
                 context.startActivity(callIntent)
-                speakAndFinish("$targetName ko call mila raha hoon.", badge = "Calling • $targetName")
+                speakAndFinish("$resolvedDisplayName ko call mila raha hoon.", badge = "Calling • $resolvedDisplayName")
             } catch (e: SecurityException) {
                 onLog("Call permission error: ${e.message}")
                 speakAndFinish("Call karne ke liye Phone permission allow karein.", badge = "Permission Needed")
@@ -1119,15 +1412,127 @@ class CommandExecutor(
     }
 
     private fun lookupContactNumber(name: String): String? {
-        val uri = Uri.withAppendedPath(ContactsContract.CommonDataKinds.Phone.CONTENT_FILTER_URI, Uri.encode(name))
-        val projection = arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER)
-        return try {
+        return resolveContact(name)?.second
+    }
+
+    /**
+     * Fuzzy Contact Resolver:
+     * 1. Exact/Prefix/Substring match via ContactsContract
+     * 2. Phonetic/skeleton + Levenshtein similarity across all saved contacts (handles Roman Urdu spellings like Zeshan/Zeeshan)
+     */
+    private fun resolveContact(rawQuery: String): Pair<String, String>? {
+        val cleanQuery = rawQuery.trim()
+        if (cleanQuery.isEmpty()) return null
+
+        val uri = Uri.withAppendedPath(ContactsContract.CommonDataKinds.Phone.CONTENT_FILTER_URI, Uri.encode(cleanQuery))
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        try {
             val cursor = context.contentResolver.query(uri, projection, null, null, null)
             cursor?.use {
-                if (it.moveToFirst()) it.getString(0) else null
+                if (it.moveToFirst()) {
+                    val dName = it.getString(0) ?: cleanQuery
+                    val num = it.getString(1)
+                    if (!num.isNullOrBlank()) return Pair(dName, num)
+                }
             }
         } catch (_: Exception) {
-            null
         }
+
+        // Full fuzzy scan across phonebook contacts
+        val allContacts = ArrayList<Pair<String, String>>()
+        try {
+            val fullCursor = context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                null
+            )
+            fullCursor?.use {
+                val nameIdx = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (it.moveToNext() && allContacts.size < 1500) {
+                    val dName = if (nameIdx >= 0) it.getString(nameIdx) else null
+                    val num = if (numIdx >= 0) it.getString(numIdx) else null
+                    if (!dName.isNullOrBlank() && !num.isNullOrBlank()) {
+                        allContacts.add(Pair(dName.trim(), num.trim()))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return null
+        }
+
+        if (allContacts.isEmpty()) return null
+        val qLower = cleanQuery.lowercase(Locale.getDefault())
+        val qSkel = phoneticSkeleton(qLower)
+
+        var bestPair: Pair<String, String>? = null
+        var bestScore = 0.0
+
+        for ((cName, cNum) in allContacts) {
+            val cLower = cName.lowercase(Locale.getDefault())
+            val score = when {
+                cLower == qLower -> 1.0
+                cLower.startsWith(qLower) -> 0.94
+                cLower.contains(qLower) || qLower.contains(cLower) -> 0.88
+                else -> {
+                    val cSkel = phoneticSkeleton(cLower)
+                    val simFull = normalizedSimilarity(qLower, cLower)
+                    val simSkel = normalizedSimilarity(qSkel, cSkel)
+                    maxOf(simFull, simSkel * 0.95)
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestPair = Pair(cName, cNum)
+            }
+        }
+
+        return if (bestScore >= 0.64) bestPair else null
+    }
+
+    private fun phoneticSkeleton(text: String): String {
+        return text.lowercase(Locale.getDefault())
+            .replace(Regex("[^a-z0-9]"), "")
+            .replace("ph", "f")
+            .replace("kh", "k")
+            .replace("gh", "g")
+            .replace("ee", "i")
+            .replace("oo", "u")
+            .replace("aa", "a")
+            .replace('z', 's')
+            .replace('q', 'k')
+    }
+
+    private fun normalizedSimilarity(a: String, b: String): Double {
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        val maxLen = maxOf(a.length, b.length)
+        val dist = levenshtein(a, b)
+        return 1.0 - (dist.toDouble() / maxLen.toDouble())
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+        val m = a.length
+        val n = b.length
+        var prev = IntArray(n + 1) { it }
+        var curr = IntArray(n + 1)
+        for (i in 1..m) {
+            curr[0] = i
+            for (j in 1..n) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(
+                    prev[j] + 1,
+                    minOf(curr[j - 1] + 1, prev[j - 1] + cost)
+                )
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[n]
     }
 }

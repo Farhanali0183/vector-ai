@@ -12,6 +12,7 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.vector.assistant.automation.WhatsAppChatAgent
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 data class IndexedUiNode(
@@ -121,9 +122,129 @@ class VectorAccessibilityService : AccessibilityService() {
         performGlobalAction(GLOBAL_ACTION_RECENTS)
     }
 
+    fun openQuickSettings() {
+        performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+    }
+
+    fun takeScreenshot(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+        } else {
+            false
+        }
+    }
+
+    fun toggleSplitScreen(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
+    }
+
     fun lockScreen() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+        }
+    }
+
+    fun getActivePackageName(): String = rootInActiveWindow?.packageName?.toString().orEmpty()
+
+    /**
+     * Extracts visible phone numbers and contact/header names from the currently open screen
+     * (e.g., WhatsApp chat header, WhatsApp contact list, or Dialer).
+     */
+    fun extractActiveScreenPhoneNumbersAndNames(): Pair<List<String>, List<String>> {
+        val root = rootInActiveWindow ?: return Pair(emptyList(), emptyList())
+        val lines = LinkedHashSet<String>()
+        collectVisibleTexts(root, lines, depth = 0)
+
+        val phoneRegex = Regex("(\\+?\\d[\\d\\s\\-()]{6,16}\\d)")
+        val numbers = LinkedHashSet<String>()
+        val names = LinkedHashSet<String>()
+
+        for (line in lines) {
+            for (m in phoneRegex.findAll(line)) {
+                val cleanNum = m.value.filter { it.isDigit() || it == '+' }
+                if (cleanNum.length >= 7) numbers.add(cleanNum)
+            }
+            val lower = line.lowercase(Locale.getDefault())
+            if (line.length in 2..36 &&
+                !lower.contains("type a message") &&
+                !lower.contains("online") &&
+                !lower.contains("last seen") &&
+                !lower.contains("typing") &&
+                !lower.contains("search") &&
+                !lower.contains("whatsapp") &&
+                !line.all { it.isDigit() || it == ':' || it == ' ' }
+            ) {
+                names.add(line)
+            }
+        }
+        return Pair(numbers.toList(), names.take(6))
+    }
+
+    /**
+     * Captures a multi-screen transcript of an open chat (WhatsApp, Messenger, Instagram, SMS)
+     * by scrolling upward briefly to collect earlier messages and stitching them in order.
+     */
+    suspend fun captureScrollableChatTranscript(maxScrolls: Int = 2): String {
+        val root0 = rootInActiveWindow ?: return ""
+        val pkg = root0.packageName?.toString().orEmpty()
+        val pages = ArrayList<List<String>>()
+
+        val firstPage = LinkedHashSet<String>()
+        collectVisibleTexts(root0, firstPage, depth = 0)
+        if (firstPage.isNotEmpty()) pages.add(firstPage.toList())
+
+        var scrolledCount = 0
+        for (i in 0 until maxScrolls) {
+            if (!scrollScreen(forward = false)) break
+            scrolledCount++
+            delay(420L)
+            val rootAfter = rootInActiveWindow ?: break
+            val pageSet = LinkedHashSet<String>()
+            collectVisibleTexts(rootAfter, pageSet, depth = 0)
+            if (pageSet.isNotEmpty()) pages.add(pageSet.toList())
+        }
+
+        // Restore scroll position back down to latest messages
+        for (i in 0 until scrolledCount) {
+            scrollScreen(forward = true)
+            delay(220L)
+        }
+
+        // Combine oldest-to-newest, deduplicating overlapping lines
+        val combined = LinkedHashSet<String>()
+        for (page in pages.reversed()) {
+            for (line in page) {
+                val lower = line.lowercase(Locale.getDefault())
+                if (lower == "type a message" || lower == "message" || lower == "voice message") continue
+                combined.add(line)
+            }
+        }
+        if (combined.isEmpty()) return ""
+        return "App: $pkg\nChat Messages:\n" + combined.joinToString("\n")
+    }
+
+    fun performSwipe(direction: String): Boolean {
+        val w = resources.displayMetrics.widthPixels.toFloat()
+        val h = resources.displayMetrics.heightPixels.toFloat()
+        if (w <= 0f || h <= 0f) return false
+
+        val dir = direction.lowercase(Locale.getDefault())
+        val (sx, sy, ex, ey) = when {
+            dir.contains("left") || dir.contains("baen") -> listOf(w * 0.82f, h * 0.5f, w * 0.18f, h * 0.5f)
+            dir.contains("right") || dir.contains("daen") -> listOf(w * 0.18f, h * 0.5f, w * 0.82f, h * 0.5f)
+            dir.contains("up") || dir.contains("upar") -> listOf(w * 0.5f, h * 0.76f, w * 0.5f, h * 0.24f)
+            else -> listOf(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.78f)
+        }
+        return try {
+            val path = Path().apply {
+                moveTo(sx, sy)
+                lineTo(ex, ey)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 220L)
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        } catch (e: Exception) {
+            Log.e(TAG, "Swipe gesture failed: ${e.message}")
+            false
         }
     }
 

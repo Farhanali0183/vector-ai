@@ -304,7 +304,7 @@ class AudioRecorderManager(
                 }
 
                 val isDirect = (captureMode == CaptureMode.DIRECT_COMMAND)
-                val maxSilenceFrames = if (isDirect) 14 else 11 // ~900ms vs ~700ms
+                val maxSilenceFrames = if (isDirect) 9 else 10 // ~575ms fast turn-taking vs ~640ms
                 val maxSamples = if (isDirect) sampleRate * 12 else sampleRate * 7
 
                 if (silenceFrames >= maxSilenceFrames || voiceBuffer.size >= maxSamples) {

@@ -30,6 +30,12 @@ data class GeminiAudioResult(
     val errorMessage: String = ""
 )
 
+data class ChatAnalysisResult(
+    val isSuccess: Boolean,
+    val spokenSummary: String,
+    val fullReport: String
+)
+
 /**
  * Connects Vector Assistant directly to Google Gemini v1beta API.
  * Features:
@@ -420,6 +426,101 @@ class GeminiBrainClient(private val context: Context) {
         UiStepDecision("failed", "none", -1, "", "Screen action samajh nahi aayi.")
     }
 
+    /**
+     * Deep Chat Analyzer:
+     * Analyzes an entire conversation (from open screen, pasted text, or notification log) and
+     * returns a clear Roman Urdu spoken summary + structured report covering:
+     * 1. Khulasa (Summary)
+     * 2. Key Points
+     * 3. Behaviour & Tone Observation
+     * 4. Relationship Assessment
+     * 5. Suggested Next Action / Reply
+     */
+    suspend fun analyzeChatDeeply(
+        chatContent: String,
+        userFocus: String = ""
+    ): ChatAnalysisResult = withContext(Dispatchers.IO) {
+        val apiKey = getApiKey()
+            ?: return@withContext ChatAnalysisResult(false, "Gemini API key connect nahi hai.", "Gemini API key missing.")
+
+        val sysPrompt = """
+            You are an expert Psychologist, Communication Analyst, and loyal AI Advisor.
+            Analyze the given chat conversation carefully and return ONLY valid JSON:
+            {
+              "spoken_summary": string,
+              "khulasa": string,
+              "key_points": [string],
+              "behaviour_observation": string,
+              "relationship_analysis": string,
+              "suggested_next_step": string
+            }
+
+            Rules:
+            - Language: Natural, clear Roman Urdu (with simple English terms where helpful). No markdown asterisks (*, #).
+            - "spoken_summary": 2-3 crisp spoken sentences summarizing what the chat was about, each person's behaviour, and their relationship.
+            - "khulasa": Clear 3-4 line summary of the whole conversation.
+            - "key_points": 3 to 6 concise bullet points of topics, promises, questions, or decisions.
+            - "behaviour_observation": Observe both sides' tone, mood, respect, honesty, interest, anger, warmth, or hesitation with concrete clues from the chat.
+            - "relationship_analysis": Clearly state what kind of relation they seem to have (e.g., close friends, romantic/caring, formal/professional, family, one-sided, tense/arguing) and why.
+            - "suggested_next_step": Practical advice or a smart reply suggestion.
+        """.trimIndent()
+
+        val userMsg = buildString {
+            if (userFocus.isNotBlank()) append("User Question / Focus: $userFocus\n\n")
+            append("Chat Transcript:\n${chatContent.take(7000)}")
+        }
+
+        val turn = listOf(JSONObject().apply {
+            put("role", "user")
+            put("parts", JSONArray().apply {
+                put(JSONObject().apply { put("text", userMsg) })
+            })
+        })
+
+        val res = callWithModelFallback(
+            apiKey = apiKey,
+            systemInstruction = sysPrompt,
+            contentsList = turn,
+            expectJson = true,
+            maxTokens = 1024
+        )
+
+        if (!res.isSuccess) {
+            return@withContext ChatAnalysisResult(false, res.text, res.text)
+        }
+
+        val json = extractJsonObject(res.text)
+        if (json != null) {
+            val spoken = json.optString("spoken_summary", "").replace("*", "").trim()
+            val khulasa = json.optString("khulasa", "").trim()
+            val pointsArr = json.optJSONArray("key_points")
+            val pointsSb = StringBuilder()
+            if (pointsArr != null) {
+                for (i in 0 until pointsArr.length()) {
+                    val p = pointsArr.optString(i, "").trim()
+                    if (p.isNotEmpty()) pointsSb.append("${i + 1}. $p\n")
+                }
+            }
+            val behaviour = json.optString("behaviour_observation", "").trim()
+            val relation = json.optString("relationship_analysis", "").trim()
+            val nextStep = json.optString("suggested_next_step", "").trim()
+
+            val report = buildString {
+                if (khulasa.isNotEmpty()) append("KHULASA:\n$khulasa\n\n")
+                if (pointsSb.isNotEmpty()) append("AHEM NUKAAT (KEY POINTS):\n${pointsSb.toString().trim()}\n\n")
+                if (behaviour.isNotEmpty()) append("BEHAVIOUR OBSERVATION:\n$behaviour\n\n")
+                if (relation.isNotEmpty()) append("RELATIONSHIP ANALYSIS:\n$relation\n\n")
+                if (nextStep.isNotEmpty()) append("MASHWARA / NEXT STEP:\n$nextStep")
+            }.trim()
+
+            val finalSpoken = spoken.ifBlank { khulasa.ifBlank { "Chat analysis tayar hai." } }
+            return@withContext ChatAnalysisResult(true, finalSpoken, report.ifBlank { finalSpoken })
+        }
+
+        val cleanRaw = res.text.replace("*", "").replace("#", "").trim()
+        ChatAnalysisResult(true, cleanRaw.take(220), cleanRaw)
+    }
+
     private fun buildStructuredSystemPrompt(requireWakeWord: Boolean): String {
         val memoriesSnippet = memoryManager.getFormattedMemoriesForPrompt()
         val chatContext = WhatsAppChatAgent.getPromptContextSummary()
@@ -462,10 +563,13 @@ class GeminiBrainClient(private val context: Context) {
                - "time": Asking current clock time.
                - "battery": Asking phone battery level.
                - "volume_up" / "volume_down": Raise, lower, or mute phone volume.
-               - "call": Call or dial a contact/number. Put contact name or digits in 'target'.
+               - "call": Phone SIM call to a contact, number, or currently visible screen contact/number ("Ali ko call karo", "is number par call milao", "WhatsApp par jo samne hai us ko call karo"). Put contact name or digits in 'target' (or "current_screen" if referring to the person open on screen!).
+               - "whatsapp_call": Voice or Video call on WhatsApp ("Ali ko WhatsApp call karo", "Sara ko WhatsApp video call milao"). Put contact name in 'target' (or "current_screen") and "video" or "voice" in 'message'.
                - "whatsapp_single": Start a WhatsApp message to a named contact (e.g. "Ali ko hy ka message bhejo", "Ahmed ko koi pyara sa msg karo"). Put contact name in 'target' and the actual ready-to-send message text in 'message' (write a warm/sweet message yourself if user asks for a sweet/nice message!).
                - "whatsapp_reply": Reply to an incoming/active WhatsApp chat OR send a requested message to the current/latest sender (e.g. "is ka reply do", "haan jawab de do", "use sweet sa message karo", "bolo main abhi busy hoon"). Put recipient name in 'target' (use Latest Incoming Chat Sender or Last Messaged Contact from Live Device Context if user says "is ko"/"us ko"), and put the COMPLETE crafted reply text in 'message'!
                - "whatsapp_bulk": Send AI WhatsApp campaign to multiple contacts. Put comma-separated names in 'target' and topic in 'message'.
+               - "analyze_chat": Analyze a chat conversation deeply — summarize what was discussed (khulasa), key points, behaviour/tone observation, and relationship assessment ("is chat ko analyze karo", "chat ka khulasa batao", "in ka relation aur behaviour kaisa hai", or when user pastes a chat). Put pasted chat or specific question in 'message' and contact name (if any) in 'target'.
+               - "system_control": Full phone hardware & OS controls — put exact action in 'target': "screenshot", "quick_settings", "recents", "split_screen", "silent", "vibrate", "normal_ring", "wifi_panel", "bluetooth_panel", "internet_panel", "volume_panel", "brightness_up", "brightness_down", "swipe_up", "swipe_down", "swipe_left", "swipe_right".
                - "youtube": Search ONLY on YouTube without auto-playing (e.g. "YouTube par news search karo"). Put query in 'message'.
                - "youtube_play": Search AND actually play/open a video/song/naat on YouTube (e.g. "YouTube par Atif Aslam ka gana play karo", "Pasoori song lagao YouTube par", "koi funny video chalao"). Put search query in 'message'.
                - "open_app": ONLY launch an app with no further in-app task (e.g. "Instagram kholo").
@@ -702,8 +806,8 @@ class GeminiBrainClient(private val context: Context) {
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("x-goog-api-key", apiKey)
                 doOutput = true
-                connectTimeout = 15000
-                readTimeout = 20000
+                connectTimeout = 10000
+                readTimeout = 16000
             }
 
             val contentsArray = JSONArray()
@@ -712,7 +816,7 @@ class GeminiBrainClient(private val context: Context) {
             }
 
             val genConfig = JSONObject().apply {
-                put("temperature", if (expectJson) 0.35 else 0.7)
+                put("temperature", if (expectJson) 0.15 else 0.7)
                 put("maxOutputTokens", maxTokens)
                 if (allowJsonMime) {
                     put("responseMimeType", "application/json")

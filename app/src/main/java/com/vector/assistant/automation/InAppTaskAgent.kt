@@ -38,7 +38,8 @@ class InAppTaskAgent(
 
     fun runTask(
         goal: String,
-        initialWaitMs: Long = 1800L,
+        initialWaitMs: Long = 1600L,
+        expectedPackageHint: String? = null,
         youtubeAutoPlayPackage: String? = null,
         onFinished: (spokenReply: String, badge: String) -> Unit
     ) {
@@ -53,8 +54,24 @@ class InAppTaskAgent(
                 return@launch
             }
 
-            if (initialWaitMs > 0L) {
-                delay(initialWaitMs)
+            // Adaptive fast polling: act as soon as the target app/window renders instead of waiting blindly
+            val pkgHint = expectedPackageHint ?: youtubeAutoPlayPackage
+            if (pkgHint != null && initialWaitMs > 0L) {
+                var waited = 0L
+                val minSettle = 550L
+                delay(minSettle)
+                waited += minSettle
+                while (waited < initialWaitMs) {
+                    val activePkg = acc.getActivePackageName()
+                    if (activePkg.contains(pkgHint, ignoreCase = true)) {
+                        delay(250L)
+                        break
+                    }
+                    delay(220L)
+                    waited += 220L
+                }
+            } else if (initialWaitMs > 0L) {
+                delay(initialWaitMs.coerceAtMost(900L))
             }
 
             val stepHistory = ArrayList<String>()
@@ -117,7 +134,7 @@ class InAppTaskAgent(
 
                 if (youtubeAutoPlayPackage != null && decision.action == "click" && acted) {
                     // On YouTube, clicking the chosen video starts playback immediately!
-                    delay(800L)
+                    delay(500L)
                     onFinished(
                         decision.reply.ifBlank { "Video play kar raha hoon." },
                         "YouTube Play"
@@ -130,7 +147,7 @@ class InAppTaskAgent(
                     return@launch
                 }
 
-                delay(1250L)
+                delay(650L)
             }
 
             if (youtubeAutoPlayPackage != null && acc.clickFirstContentResult(youtubeAutoPlayPackage)) {
